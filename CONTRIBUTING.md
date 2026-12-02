@@ -43,6 +43,14 @@ from the README quickstart: convert `lerobot/pusht`, open it with lerobot's
 `LeRobotDataset`. Run `lerobot-lance-doctor` on the source first — a defect
 the doctor flags is a source problem, not a converter bug.
 
+## Publishing to PyPI
+
+Update `project.version` in `pyproject.toml` and merge the version change. Push a
+`v<version>` tag on the release commit to trigger `.github/workflows/publish.yml`.
+The workflow checks the tag, builds the wheel and source distribution, and
+publishes them using the `pypi` GitHub environment and PyPI Trusted Publishing.
+To check the distributions locally, run `scripts/release.sh --build-only`.
+
 ## Code style
 
 - Type hints where useful, not religiously.
