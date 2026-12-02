@@ -79,7 +79,7 @@ def test_range_io_overlaps_current_decode(dataset_root, monkeypatch):
 
     monkeypatch.setattr(lancedb.table.LanceTable, "fetch_blob_ranges", fetch_ranges)
     monkeypatch.setattr(LanceDBDataset, "_decode_mini_file", decode_mini)
-    ds = LanceDBDataset(root=dataset_root)
+    ds = LanceDBDataset(root=dataset_root, use_mini_mp4=True)
     with ds.lookahead_loader(batch_sampler=[[0], [10]], lookahead_batches=1) as it:
         assert [b["index"].item() for b in it] == [0, 10]
     assert finished.is_set() and background

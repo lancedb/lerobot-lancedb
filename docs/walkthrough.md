@@ -83,8 +83,9 @@ counts, with `sampling_strategy="round_robin"` also available.
 Each worker coalesces compressed reads for up to `prefetch_anchors` center frames, then decodes on demand.
 It can retain an independent frame tensor only while another anchor in that window requests it.
 Both `max_decoded_reuse_frames` and `max_decoded_reuse_bytes` bound these tensors. The optional
-`videos.lance.sample_index` provides the MP4 sample positions and timestamps used for indexed RGB reads.
-`--no-sample-index` disables writing it and `use_mini_mp4=False` disables its use at read time.
+`videos.lance.sample_index` provides the MP4 sample positions and timestamps for opt-in indexed RGB
+mini-MP4 reads (`use_mini_mp4=True`; disabled by default so cached decoders stay warm across batches).
+`--no-sample-index` disables writing it at conversion time.
 
 ## Choosing a video base
 

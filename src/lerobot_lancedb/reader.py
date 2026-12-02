@@ -748,10 +748,11 @@ class LanceDBDataset(torch.utils.data.Dataset):
         return_uint8: Return RGB frames as raw uint8 instead of normalized float32.
         storage_options: Options passed to the connection and each table, including External blob bases.
         token: Hub token, or False to disable implicit Hub authentication.
-        video_decoder_cache_size: Max decoders per worker (default 16, also
+        video_decoder_cache_size: Max decoders per worker (default 256, also
             bounded by a 2 GiB per-worker byte budget).
         columns: Requested features and optional task label. Defaults to all features and task.
-        use_mini_mp4: Decode indexed RGB blob ranges using small MP4 containers in memory.
+        use_mini_mp4: Opt in to decoding indexed RGB blob ranges via in-memory mini-MP4
+            containers (default ``False`` so cached decoders stay warm across batches).
         depth_output_unit: Unit depth features dequantize to (``'mm'`` or ``'m'``).
             Depth decodes through pyav (16-bit planes torchcodec cannot emit).
     """
@@ -772,7 +773,7 @@ class LanceDBDataset(torch.utils.data.Dataset):
         token: str | bool | None = None,
         *,
         columns: Sequence[str] | None = None,
-        use_mini_mp4: bool = True,
+        use_mini_mp4: bool = False,
     ):
         super().__init__()
         require_package("lancedb", extra="lance")
@@ -915,7 +916,7 @@ class LanceDBDataset(torch.utils.data.Dataset):
         self._prefetch_pool: ThreadPoolExecutor | None = None
         self._decode_pool: ThreadPoolExecutor | None = None
         if video_decoder_cache_size is None:
-            video_decoder_cache_size = 16
+            video_decoder_cache_size = 256
         self._decoder_cache = _VideoDecoderLRU(video_decoder_cache_size, byte_budget=2 << 30)  # 2GB cap
 
     def _episode_numpy(self, name: str, dtype: type[np.generic]) -> np.ndarray:
