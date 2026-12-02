@@ -128,7 +128,11 @@ def test_cold_multi_file_mini_ranges(indexed_videos, monkeypatch):
     responses.clear()
     handles.clear()
     ds = reader.LanceDBDataset(
-        root=output, storage_options=options, return_uint8=True, columns=[VIDEO_KEY, "timestamp"]
+        root=output,
+        storage_options=options,
+        return_uint8=True,
+        columns=[VIDEO_KEY, "timestamp"],
+        use_mini_mp4=True,
     )
     results = ds.__getitems__(indices)
     assert len(responses) == 2 < baseline_gets
@@ -178,7 +182,7 @@ def test_heavy_file_promotes_on_second_batch(indexed_videos, monkeypatch):
         lancedb.table.LanceTable, "fetch_blob_files", lambda *_: pytest.fail("Opened BlobFile")
     )
     monkeypatch.setattr("torchcodec.decoders.VideoDecoder", observe)
-    ds = reader.LanceDBDataset(root=root, storage_options=options, return_uint8=True)
+    ds = reader.LanceDBDataset(root=root, storage_options=options, return_uint8=True, use_mini_mp4=True)
     ref = VideoDecoder(paths[0])
     index = reader.ParsedSampleIndex.parse(
         lancedb.connect(root)
@@ -216,7 +220,7 @@ def test_heavy_file_promotes_on_second_batch(indexed_videos, monkeypatch):
 
 def test_mini_pts_mismatch_reopens_only_failed_file(indexed_videos, monkeypatch):
     root, paths, options, count = indexed_videos
-    ds = reader.LanceDBDataset(root=root, storage_options=options, return_uint8=True)
+    ds = reader.LanceDBDataset(root=root, storage_options=options, return_uint8=True, use_mini_mp4=True)
     real_decoder = VideoDecoder
     opened = []
 
@@ -280,7 +284,7 @@ def test_open_gop_falls_back_to_sparse_decoder(tmp_path):
     out = tmp_path / "managed"
     convert(out, root=src, video_mode="copy")
     key = (VIDEO_KEY, 0, 0)
-    ds = reader.LanceDBDataset(root=out, return_uint8=True)
+    ds = reader.LanceDBDataset(root=out, return_uint8=True, use_mini_mp4=True)
     index = reader.ParsedSampleIndex.parse(
         lancedb.connect(out)
         .open_table("videos")
@@ -686,3 +690,13 @@ def test_projection_skips_unused_cameras_and_tabular_columns(tmp_path, monkeypat
     assert set(reader.LanceDBDataset(root=output, columns=["task"])[0]) == {"task"}
     with pytest.raises(NotImplementedError, match="Image-backed"):
         reader.LanceDBDataset(root=output, columns=["still"])
+
+
+def test_reader_defaults_prefer_cached_sparse_decoders(indexed_videos):
+    output, _, options, _ = indexed_videos
+    ds = reader.LanceDBDataset(root=output, storage_options=options, return_uint8=True)
+    assert ds._use_mini_mp4 is False
+    assert ds._decoder_cache.capacity == 256
+    ds[0]
+    assert ds._has_sample_index is False
+    assert isinstance(ds._decoder_cache.get((VIDEO_KEY, 0, 0))[1], reader._SparseBlobSource)

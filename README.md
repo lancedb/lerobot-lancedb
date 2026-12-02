@@ -58,9 +58,10 @@ A filter selects the center frame. Its camera and action windows can still reach
 Use `lookahead_loader` to prefetch compressed video ranges while preserving a global sampler's batch order.
 Use `LanceDBEpisodePoolDataset` for exactly-once iteration within a bounded pool of episodes.
 
-Eligible RGB videos carry an optional `sample_index`. The reader uses it to construct mini-MP4s from the
-source samples and falls back to sparse reads when needed. On the PushT global-shuffle workload above,
-enabling this index saved 1,977,672 transferred bytes over the measured run, including warmup.
+Eligible RGB videos carry an optional `sample_index`. By default (`use_mini_mp4=False`,
+`video_decoder_cache_size=256`), the reader keeps decoders warm in an LRU over sparse blob ranges; pass
+`use_mini_mp4=True` to opt in to constructing per-batch mini-MP4s (for example when a working set
+far exceeds the decoder cache).
 [Sampling, checkpoints and measurements](docs/walkthrough.md#selecting-anchors-and-loading-windows)
 
 ## Install
