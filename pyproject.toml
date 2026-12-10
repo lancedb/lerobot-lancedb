@@ -66,6 +66,7 @@ dev = [
 [project.scripts]
 lerobot-lance-convert = "lerobot_lancedb.convert:main"
 lerobot-lance-doctor = "lerobot_lancedb.doctor:main"
+lerobot-lance-append = "lerobot_lancedb.append:main"
 
 [project.urls]
 homepage = "https://github.com/lancedb/lerobot-lancedb"
