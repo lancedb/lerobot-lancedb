@@ -27,6 +27,7 @@ ruff check src/
 src/lerobot_lancedb/
   convert.py           # lerobot-lance-convert: LeRobot v3.0 -> three-table Lance layout
   doctor.py            # lerobot-lance-doctor: dataset defect auditor (5 read-only checks)
+  append.py            # lerobot-lance-append: add episodes to a converted dataset in place
   vendored_schema.py   # TEMPORARY vendored schema contract (see module docstring)
 ```
 

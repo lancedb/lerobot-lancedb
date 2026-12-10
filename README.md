@@ -4,7 +4,7 @@ Convert a LeRobot v3 dataset to Lance for map-style training with a global
 shuffle. Keep the frame table on local disk and read the original videos from
 object storage, or keep both on the training machine.
 
-Three pieces:
+Four pieces:
 
 - **`lerobot-lance-convert`** - turns a LeRobot v3.0 dataset (local dir or Hub id)
   into a three-table Lance layout.
@@ -13,6 +13,8 @@ Three pieces:
   failed at least one check.
 - **`LanceDBDataset`** - the map-style training loader for the Lance layout, so
   the round trip works from this one package.
+- **`lerobot-lance-append`** - adds newly recorded episodes to a converted
+  dataset in place, so a collect-then-train loop does not reconvert everything.
 
 ## Hybrid training
 
@@ -134,6 +136,39 @@ Only the data and video files `meta/episodes` references are converted. Stray
 files under `data/` and `videos/` are skipped with a warning that reports how
 many files and parquet rows were skipped; unreferenced files are never copied,
 with or without `--allow-defects`.
+
+## Append new episodes
+
+A data flywheel (evaluate a policy, record its rollouts, keep the good ones,
+train again) adds episodes every round. Without `append`, that means merging
+the native datasets and converting the whole set again, which gets slower as the
+dataset grows. `append` writes only the new rows and videos:
+
+```bash
+lerobot-lance-append --root ./pusht-lance --src ./rec/ep0 ./rec/ep1 --append-id round1
+```
+
+```python
+from lerobot_lancedb.append import append_dataset
+
+receipt = append_dataset("./pusht-lance", ["./rec/ep0", "./rec/ep1"], "round1")
+```
+
+Each `--src` is a native LeRobot v3.0 dataset with the same features (dtype,
+shape, fps, and axis names where both declare them) and existing tasks. All
+sources in one call become one commit: new rows in `frames` and `videos`, one new
+`meta/episodes` file, updated `info.json` and `stats.json`. Existing rows and
+videos are never rewritten or re-encoded.
+
+The commit point is one row in a `commits` Lance table, which holds the full
+metadata snapshot. A crash before it rolls the tables back on the next call; a
+crash after it rolls `meta/` forward from the row. Rerunning with the same
+`--append-id` and the same sources returns the stored receipt and changes
+nothing; the same id with other data is refused.
+
+Limits: one writer at a time; do not read the dataset while an append runs (a
+reader can see mixed versions); local datasets converted with `--video-mode copy`
+only; all-train splits only; `meta.lance` is rewritten on each append.
 
 ## Load it back
 
