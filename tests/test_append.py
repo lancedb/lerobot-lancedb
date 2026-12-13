@@ -204,11 +204,17 @@ def test_crash_after_commit_rolls_forward_and_retry_does_not_duplicate(world, mo
 
 def test_retry_after_success_is_a_no_op_and_reused_id_with_other_data_is_refused(world):
     first = append_dataset(world["lance"], world["recs"], "gen0")
+    (world["recs"][0] / ".DS_Store").write_bytes(b"x")  # Hidden files are not source data.
     again = append_dataset(world["lance"], world["recs"], "gen0")
     assert again["replayed"] and again["frames_version"] == first["frames_version"]
+    assert {k: again[k] for k in first if k not in ("replayed", "seconds")} == {
+        k: v for k, v in first.items() if k not in ("replayed", "seconds")}  # Same receipt, commits_version too.
+    assert first["commits_version"] == lancedb.connect(str(world["lance"])).open_table("commits").version
     assert _frames(world["lance"]).num_rows == 39
     with pytest.raises(ValueError, match="different source content"):
         append_dataset(world["lance"], world["recs"][:1], "gen0")
+    second = append_dataset(world["lance"], world["recs"][:1], "gen1")
+    assert second["commits_version"] == lancedb.connect(str(world["lance"])).open_table("commits").version
 
 
 def test_refuses_incompatible_datasets(world, tmp_path):
@@ -263,6 +269,18 @@ def test_recovers_from_a_crash_inside_the_first_commits_create_table(world, monk
     assert receipt["recovered"] == "back" and not receipt["replayed"]
     assert _frames(world["lance"]).num_rows == 39
     assert lancedb.connect(str(world["lance"])).open_table("commits").count_rows() == 1
+    _same_items(world["lance"], world["rebuilt"])
+
+
+def test_video_files_roll_over_to_the_next_chunk(world):
+    info_path = world["lance"] / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["chunks_size"] = 2  # The base already fills chunk 0 with its two episode videos.
+    info_path.write_text(json.dumps(info, indent=4))
+    append_dataset(world["lance"], world["recs"], "gen0")
+    videos = lancedb.connect(str(world["lance"])).open_table("videos").search().select(
+        ["chunk_index", "file_index"]).limit(None).to_list()
+    assert sorted((r["chunk_index"], r["file_index"]) for r in videos) == [(0, 0), (0, 1), (1, 0), (1, 1)]
     _same_items(world["lance"], world["rebuilt"])
 
 

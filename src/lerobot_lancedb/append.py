@@ -162,10 +162,14 @@ def _refresh_meta_table(lance_root):
 
 
 def source_digest(src_roots):
-    """sha256 over every file of the source datasets, in order (index + relative path + bytes)."""
+    """sha256 over every file of the source datasets, in order (index + relative path + bytes). Hidden files
+    (.DS_Store, editor swap files) are skipped so they do not make a retry look like other data."""
     digest = hashlib.sha256()
     for i, root in enumerate(src_roots):
-        for f in sorted(p for p in Path(root).rglob("*") if p.is_file()):
+        if not Path(root).is_dir():
+            raise FileNotFoundError(f"source dataset {root} does not exist")
+        for f in sorted(p for p in Path(root).rglob("*")
+                        if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)):
             digest.update(f"{i}/{f.relative_to(root).as_posix()}".encode() + b"\0"
                           + hashlib.sha256(f.read_bytes()).digest())
     return digest.hexdigest()
@@ -217,12 +221,19 @@ def _frames_rows(src_root, src_info, src_eps, frames_schema, frame_offset, episo
             raise ValueError(f"source has no column for frames.{field.name}")
         col = shifted[source_name] if source_name in shifted else table[source_name].combine_chunks()
         if pa.types.is_fixed_size_list(field.type) and not pa.types.is_fixed_size_list(col.type):
+            if col.null_count:  # flatten() drops nulls, so the rows would shift.
+                raise ValueError(f"{src_root}: column {source_name} has null rows")
             col = pa.FixedSizeListArray.from_arrays(col.flatten(), field.type.list_size)
         columns.append(col.cast(field.type))
     return pa.Table.from_arrays(columns, schema=frames_schema)
 
 
-def _video_rows(sources, videos, video_keys):
+def _after(chunk, file, chunks_size):
+    """The (chunk, file) after this one: LeRobot puts chunks_size files in a chunk."""
+    return (chunk, file + 1) if file + 1 < chunks_size else (chunk + 1, 0)
+
+
+def _video_rows(sources, videos, video_keys, chunks_size):
     """New videos.lance rows for every mp4 the sources' episodes reference, and their (chunk, file) in the dataset.
 
     sources: [(src_root, src_info, src_eps)]; remap is keyed (source index, video key, chunk, file)."""
@@ -231,8 +242,8 @@ def _video_rows(sources, videos, video_keys):
     rows, remap = [], {}
     for key in video_keys:
         mine = [r for r in existing if r["video_key"] == key]
-        chunk = max((r["chunk_index"] for r in mine), default=0)
-        next_file = max((r["file_index"] for r in mine if r["chunk_index"] == chunk), default=-1) + 1
+        last = max(((r["chunk_index"], r["file_index"]) for r in mine), default=None)
+        chunk, next_file = (0, 0) if last is None else _after(*last, chunks_size)
         for i, (src_root, src_info, src_eps) in enumerate(sources):
             src_files = sorted({(int(c), int(f)) for c, f in zip(src_eps[f"videos/{key}/chunk_index"],
                                                                  src_eps[f"videos/{key}/file_index"], strict=True)})
@@ -243,7 +254,7 @@ def _video_rows(sources, videos, video_keys):
                              **build_video_byte_index(mp4), VIDEO_BLOB_COLUMN: data,
                              "sample_index": sample_index_from_mp4(data)})
                 remap[(i, key, c, f)] = (chunk, next_file)
-                next_file += 1
+                chunk, next_file = _after(chunk, next_file, chunks_size)
     # The blob column goes in as its storage type (large_binary); Lance encodes it into the blob column on write,
     # as lerobot-lance-convert does.
     schema = pa.schema([pa.field(VIDEO_BLOB_COLUMN, pa.large_binary()) if f.name == VIDEO_BLOB_COLUMN else f
@@ -255,7 +266,7 @@ def _next_episodes_file(ep_files, chunks_size):
     """The path after the last existing one, in the order LeRobot loads them (sorted chunk-XXX/file-XXX)."""
     last = ep_files[-1]
     chunk, file = int(last.parent.name.split("-")[1]), int(last.stem.split("-")[1])
-    chunk, file = (chunk, file + 1) if file + 1 < chunks_size else (chunk + 1, 0)
+    chunk, file = _after(chunk, file, chunks_size)
     if chunk > 999 or file > 999:
         raise ValueError("episodes metadata ran out of 3-digit chunk/file names")
     return chunk, file, f"episodes/chunk-{chunk:03d}/file-{file:03d}.parquet"
@@ -278,7 +289,8 @@ def append_dataset(lance_root, src_roots, append_id):
     if done is not None:
         if done["source_digest"] != digest:
             raise ValueError(f"append_id {append_id} was committed with different source content")
-        return {**json.loads(done["receipt_json"]), "replayed": True, "recovered": recovered}
+        return {**json.loads(done["receipt_json"]), "replayed": True, "recovered": recovered,
+                "seconds": round(time.monotonic() - started, 2)}
 
     info = _read_json(meta / "info.json")
     if info.get("storage_format") != "lance":
@@ -330,7 +342,8 @@ def append_dataset(lance_root, src_roots, append_id):
     new_frames = pa.concat_tables(parts)
     new_videos, remap = None, {}
     if videos is not None:
-        new_videos, remap = _video_rows([(r, i, e) for r, i, e, _ in sources], videos, video_keys)
+        new_videos, remap = _video_rows([(r, i, e) for r, i, e, _ in sources], videos, video_keys,
+                                        info["chunks_size"])
     for i, rows in ep_rows:
         for key in video_keys:
             mapped = [remap[(i, key, int(c), int(f))] for c, f in zip(rows[f"videos/{key}/chunk_index"],
@@ -365,7 +378,9 @@ def append_dataset(lance_root, src_roots, append_id):
                "first_episode": n_eps,
                "total_episodes": info["total_episodes"], "total_frames": info["total_frames"],
                "frames_version": frames.version, "videos_version": videos.version if videos is not None else None,
-               "episodes_file": episodes_file}
+               "episodes_file": episodes_file,
+               # Single writer: the commit below is the next commits version (1 when it creates the table).
+               "commits_version": db.open_table(COMMITS).version + 1 if _has_commits(lance_root) else 1}
     row = {"append_id": append_id, "source_digest": digest, "parent_total_episodes": n_eps,
            "frames_version": frames.version, "videos_version": receipt["videos_version"] or -1,
            "episodes_file": episodes_file, "episodes_parquet": buf.getvalue(),
@@ -386,7 +401,6 @@ def append_dataset(lance_root, src_roots, append_id):
         raise RuntimeError("simulated crash after commit")
     _materialize(lance_root, row)
     (meta / JOURNAL).unlink()
-    receipt["commits_version"] = db.open_table(COMMITS).version
     return {**receipt, "replayed": False, "recovered": recovered, "seconds": round(time.monotonic() - started, 2)}
 
 
