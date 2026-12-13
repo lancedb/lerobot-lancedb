@@ -222,6 +222,13 @@ def test_refuses_incompatible_datasets(world, tmp_path):
     (split / "meta" / "info.json").write_text(json.dumps(info))
     with pytest.raises(ValueError, match="only all-train"):
         append_dataset(split, world["recs"], "bad-split")
+    test_rec = tmp_path / "test-rec"  # A test-split source must not become training data.
+    shutil.copytree(world["recs"][0], test_rec)
+    info = json.loads((test_rec / "meta" / "info.json").read_text())
+    info["splits"] = {"test": "0:1"}
+    (test_rec / "meta" / "info.json").write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="source splits"):
+        append_dataset(world["lance"], test_rec, "bad-source-split")
     external = tmp_path / "external-lance"
     shutil.copytree(world["lance"], external)
     info = json.loads((external / "meta" / "info.json").read_text())
@@ -229,6 +236,34 @@ def test_refuses_incompatible_datasets(world, tmp_path):
     (external / "meta" / "info.json").write_text(json.dumps(info))
     with pytest.raises(ValueError, match="external videos"):
         append_dataset(external, world["recs"], "bad-external")
+
+
+def test_reads_only_referenced_data_files_and_refuses_misnumbered_rows(world, tmp_path):
+    recs = [tmp_path / "orphan-rec0", world["recs"][1]]
+    shutil.copytree(world["recs"][0], recs[0])
+    data = sorted((recs[0] / "data").rglob("*.parquet"))[0]
+    shutil.copy(data, data.with_name("file-099.parquet"))  # Not in meta/episodes: skipped, as convert does.
+    append_dataset(world["lance"], recs, "gen0")
+    got, want = _frames(world["lance"]), _frames(world["rebuilt"])
+    for name in got.column_names:
+        assert got[name].equals(want[name]), f"frames column {name} differs"
+    shifted = tmp_path / "shifted-rec"
+    shutil.copytree(world["recs"][1], shifted)
+    data = sorted((shifted / "data").rglob("*.parquet"))[0]
+    table = pq.read_table(data)
+    pq.write_table(table.set_column(0, "index", pa.array([i + 5 for i in table["index"].to_pylist()])), data)
+    with pytest.raises(ValueError, match="do not match meta/episodes"):
+        append_dataset(world["lance"], shifted, "gen1")
+
+
+def test_recovers_from_a_crash_inside_the_first_commits_create_table(world, monkeypatch):
+    _crash(monkeypatch, "after_tables", world["lance"], world["recs"], "gen0")
+    (world["lance"] / "commits.lance" / "data").mkdir(parents=True)  # Half-created table: no manifest.
+    receipt = append_dataset(world["lance"], world["recs"], "gen0")
+    assert receipt["recovered"] == "back" and not receipt["replayed"]
+    assert _frames(world["lance"]).num_rows == 39
+    assert lancedb.connect(str(world["lance"])).open_table("commits").count_rows() == 1
+    _same_items(world["lance"], world["rebuilt"])
 
 
 def test_episodes_files_keep_lerobot_load_order_across_chunks():

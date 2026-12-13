@@ -18,7 +18,9 @@ Commit protocol:
 1. recover() any half-finished append (see below).
 2. If commits.lance already holds append_id: same source digest -> return the stored receipt (idempotent retry);
    different digest -> refuse.
-3. Validate, then write meta/append_journal.json atomically: append_id + table versions before the write.
+3. Read and validate every source (frames, videos, episode rows, stats) and build the new metadata, then write
+   meta/append_journal.json atomically: append_id + table versions before the write. Nothing past this point reads
+   a source, so a bad source fails before the dataset changes.
 4. frames.add(), videos.add(): new rows only; nothing already in the dataset is rewritten or re-encoded.
 5. commits.add(one row) -- THE commit point, a single Lance table commit. The row is a full snapshot: frames and
    videos versions, the new meta/episodes file bytes, info.json, stats.json, the tasks digest, the receipt.
@@ -33,7 +35,10 @@ Limits:
 - Readers must not open the dataset while an append runs: LeRobot loads meta/ file by file and the frames table
   lazily, so a reader in the window sees mixed versions. Upstream fix: readers resolve one commit row and checkout
   its versions (needs DatasetInfo/reader changes in LeRobot).
-- Only all-train datasets (splits == train 0:N); new tasks are refused.
+- Only all-train datasets and sources (splits == train 0:N); new tasks are refused.
+- Only the data files a source's meta/episodes references are read (other parquet files are orphans, as in
+  lerobot-lance-convert); their rows must be exactly those episodes, numbered from 0.
+- Sources must not change while an append runs: the digest is taken first and the files are read after.
 - Feature check: dtype, shape, fps, and `names` where both sides declare them. Units/frames/relative-vs-absolute
   actions are not described in LeRobot metadata, so they cannot be checked here.
 - meta.lance is rewritten whole and the videos key column is scanned per append: O(history metadata), small for
@@ -46,6 +51,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -100,8 +106,14 @@ def _db(lance_root):
     return lancedb.connect(str(lance_root))
 
 
-def _commit_row(db, append_id):
-    if COMMITS not in db.list_tables().tables:
+def _has_commits(lance_root):
+    """Whether commits.lance holds a version. A crash inside the first append's create_table can leave a directory
+    without a manifest: lancedb lists that table but cannot open it, and it holds no commit."""
+    return any((Path(lance_root) / f"{COMMITS}.lance" / "_versions").glob("*.manifest"))
+
+
+def _commit_row(lance_root, db, append_id):
+    if not _has_commits(lance_root):
         return None
     rows = db.open_table(COMMITS).search().where(f"append_id = '{append_id}'").limit(2).to_list()
     if len(rows) > 1:
@@ -124,7 +136,7 @@ def recover(lance_root):
         return None
     journal = _read_json(journal_path)
     db = _db(lance_root)
-    row = _commit_row(db, journal["append_id"])
+    row = _commit_row(lance_root, db, journal["append_id"])
     if row is not None:
         _materialize(lance_root, row)
         outcome = "forward"
@@ -170,16 +182,29 @@ def _check_compatible(info, src_info):
             raise ValueError(f"feature {key} differs: dataset {feature}, source {mine}")
         if feature.get("names") is not None and mine.get("names") is not None and feature["names"] != mine["names"]:
             raise ValueError(f"feature {key} axis names differ: dataset {feature['names']}, source {mine['names']}")
-    n = info["total_episodes"]
-    if info.get("splits", {"train": f"0:{n}"}) != {"train": f"0:{n}"}:
-        raise ValueError(f"only all-train datasets are supported; splits are {info['splits']}")
+    for name, i in (("dataset", info), ("source", src_info)):
+        n = i["total_episodes"]
+        if i.get("splits", {"train": f"0:{n}"}) != {"train": f"0:{n}"}:
+            raise ValueError(f"only all-train datasets are supported; {name} splits are {i['splits']}")
 
 
-def _frames_rows(src_root, frames_schema, frame_offset, episode_offset, task_map):
-    """The source's data/ rows in the frames table's schema, shifted to follow the current dataset."""
+def _frames_rows(src_root, src_info, src_eps, frames_schema, frame_offset, episode_offset, task_map):
+    """The source's frame rows in the frames table's schema, shifted to follow the current dataset.
 
-    table = pa.concat_tables(pq.read_table(f) for f in sorted((Path(src_root) / "data").rglob("*.parquet")))
+    Reads only the data files src_eps references, and checks the rows are exactly those episodes, numbered from 0
+    and contiguous, since the shift assumes it."""
+    files = sorted({(int(c), int(f)) for c, f in zip(src_eps["data/chunk_index"], src_eps["data/file_index"],
+                                                     strict=True)})
+    table = pa.concat_tables(
+        pq.read_table(Path(src_root) / src_info["data_path"].format(chunk_index=c, file_index=f)) for c, f in files)
     table = table.sort_by("index")
+    lengths = (src_eps["dataset_to_index"] - src_eps["dataset_from_index"]).tolist()
+    if (src_eps["episode_index"].tolist() != list(range(len(src_eps)))
+            or src_eps["dataset_from_index"].tolist() != [0, *src_eps["dataset_to_index"].tolist()[:-1]]
+            or table["index"].to_pylist() != list(range(table.num_rows))
+            or table["episode_index"].to_pylist() != [e for e, n in enumerate(lengths) for _ in range(n)]):
+        raise ValueError(f"{src_root}: data rows do not match meta/episodes (episodes and frames must be numbered "
+                         "from 0 and contiguous)")
     shifted = {
         "index": pc.add(table["index"], frame_offset).combine_chunks(),
         "episode_index": pc.add(table["episode_index"], episode_offset).combine_chunks(),
@@ -249,7 +274,7 @@ def append_dataset(lance_root, src_roots, append_id):
     recovered = recover(lance_root)
     digest = source_digest(src_roots)
     db = _db(lance_root)
-    done = _commit_row(db, append_id)
+    done = _commit_row(lance_root, db, append_id)
     if done is not None:
         if done["source_digest"] != digest:
             raise ValueError(f"append_id {append_id} was committed with different source content")
@@ -291,12 +316,9 @@ def append_dataset(lance_root, src_roots, append_id):
             raise ValueError(f"episode metadata columns differ: {sorted(differ)[:5]}")
     ep_chunk, ep_file, episodes_file = _next_episodes_file(ep_files, info["chunks_size"])
 
-    versions = {FRAMES_TABLE: frames.version, **({VIDEOS_TABLE: videos.version} if videos is not None else {})}
-    _write_atomic(meta / JOURNAL, json.dumps({"append_id": append_id, "versions": versions}).encode())
-
     parts, frame_off, ep_off, ep_rows = [], n_frames, n_eps, []
-    for i, (src_root, _, src_eps, task_map) in enumerate(sources):
-        part = _frames_rows(src_root, frames.schema, frame_off, ep_off, task_map)
+    for i, (src_root, src_info, src_eps, task_map) in enumerate(sources):
+        part = _frames_rows(src_root, src_info, src_eps, frames.schema, frame_off, ep_off, task_map)
         rows = src_eps.copy()
         rows["episode_index"] += ep_off
         rows["dataset_from_index"] += frame_off
@@ -306,15 +328,9 @@ def append_dataset(lance_root, src_roots, append_id):
         frame_off += part.num_rows
         ep_off += len(src_eps)
     new_frames = pa.concat_tables(parts)
-    frames.add(new_frames)
-    remap, n_videos = {}, 0
+    new_videos, remap = None, {}
     if videos is not None:
         new_videos, remap = _video_rows([(r, i, e) for r, i, e, _ in sources], videos, video_keys)
-        videos.add(new_videos)
-        n_videos = new_videos.num_rows
-    if os.environ.get("LANCE_APPEND_CRASH") == "after_tables":  # Test hook.
-        raise RuntimeError("simulated crash after table writes")
-
     for i, rows in ep_rows:
         for key in video_keys:
             mapped = [remap[(i, key, int(c), int(f))] for c, f in zip(rows[f"videos/{key}/chunk_index"],
@@ -335,8 +351,18 @@ def append_dataset(lance_root, src_roots, append_id):
     info["total_episodes"] = n_eps + len(rows)
     info["total_frames"] = n_frames + new_frames.num_rows
     info["splits"] = {"train": f"0:{info['total_episodes']}"}
+
+    versions = {FRAMES_TABLE: frames.version, **({VIDEOS_TABLE: videos.version} if videos is not None else {})}
+    _write_atomic(meta / JOURNAL, json.dumps({"append_id": append_id, "versions": versions}).encode())
+    frames.add(new_frames)
+    if new_videos is not None:
+        videos.add(new_videos)
+    if os.environ.get("LANCE_APPEND_CRASH") == "after_tables":  # Test hook.
+        raise RuntimeError("simulated crash after table writes")
+
     receipt = {"append_id": append_id, "source_digest": digest, "sources": len(src_roots), "episodes": len(rows),
-               "frames": new_frames.num_rows, "videos": n_videos, "first_episode": n_eps,
+               "frames": new_frames.num_rows, "videos": 0 if new_videos is None else new_videos.num_rows,
+               "first_episode": n_eps,
                "total_episodes": info["total_episodes"], "total_frames": info["total_frames"],
                "frames_version": frames.version, "videos_version": videos.version if videos is not None else None,
                "episodes_file": episodes_file}
@@ -351,9 +377,10 @@ def append_dataset(lance_root, src_roots, append_id):
         ("episodes_parquet", pa.large_binary()), ("info_json", pa.string()), ("stats_json", pa.string()),
         ("tasks_sha256", pa.string()), ("receipt_json", pa.string())])
     table = pa.Table.from_pylist([row], schema=commit_schema)
-    if COMMITS in db.list_tables().tables:
+    if _has_commits(lance_root):
         db.open_table(COMMITS).add(table)  # Commit point.
     else:
+        shutil.rmtree(lance_root / f"{COMMITS}.lance", ignore_errors=True)  # Left by a crash in create_table.
         db.create_table(COMMITS, table)  # Commit point (first append).
     if os.environ.get("LANCE_APPEND_CRASH") == "after_commit":  # Test hook.
         raise RuntimeError("simulated crash after commit")
