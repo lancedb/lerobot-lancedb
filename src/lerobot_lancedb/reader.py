@@ -1355,7 +1355,7 @@ class LanceDBDataset(torch.utils.data.Dataset):
         # platforms); upstream video_utils imports it lazily for the same reason.
         from torchcodec.decoders import VideoDecoder  # noqa: PLC0415
 
-        self._load_file_meta([key for key in file_keys if key not in self._file_meta])
+        self._load_file_meta(file_keys)
 
         prepared: dict[tuple, tuple] = {}
         new_files = []
@@ -1433,7 +1433,8 @@ class LanceDBDataset(torch.utils.data.Dataset):
     def _schedule_lookahead(self, prepared):
         indices = [i for batch in self._lookahead_hints for i in batch]
         windows = self._plan_file_windows(self._plan_batch(indices))
-        self._load_file_meta([k for k in windows if k not in self._file_meta])
+        # The current batch is still being decoded, so its entries must survive too.
+        self._load_file_meta(list(windows | prepared))
         candidates = [k for k in windows if self._file_meta[k]["local_path"] is None]
         mini = {k: v for k, v in prepared.items() if isinstance(v, _MiniFile)}
         if self._has_sample_index:
@@ -1693,8 +1694,18 @@ class LanceDBDataset(torch.utils.data.Dataset):
         for (key, offset), payload in zip(range_targets, payloads, strict=True):
             sources[key].add(offset, payload.as_py())
 
-    def _load_file_meta(self, missing: list[tuple]) -> None:
-        """Fetch byte-index columns for files not yet in the per-worker cache."""
+    def _load_file_meta(self, file_keys: list[tuple]) -> None:
+        """Fetch byte-index columns for files not yet in the per-worker cache.
+
+        Takes every file the caller is about to read, cached or not: cached ones
+        move to the recent end, so eviction only drops files outside this call.
+        """
+        missing = []
+        for file_key in file_keys:
+            if file_key in self._file_meta:
+                self._file_meta.move_to_end(file_key)
+            else:
+                missing.append(file_key)
         if not missing:
             return
         row_ids = [self._video_row_ids[file_key] for file_key in missing]
@@ -1734,7 +1745,7 @@ class LanceDBDataset(torch.utils.data.Dataset):
                 "kf_indices": index_values[index_offsets[i] : index_offsets[i + 1]],
                 "kf_positions": position_values[position_offsets[i] : position_offsets[i + 1]],
             }
-        while len(self._file_meta) > 2048:
+        while len(self._file_meta) > max(2048, len(file_keys)):
             self._file_meta.popitem(last=False)
 
     def _window_byte_range(self, key: str, meta: dict, first_frame: int, last_frame: int) -> tuple[int, int]:

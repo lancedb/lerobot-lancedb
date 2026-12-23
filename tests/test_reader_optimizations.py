@@ -692,6 +692,25 @@ def test_projection_skips_unused_cameras_and_tabular_columns(tmp_path, monkeypat
         reader.LanceDBDataset(root=output, columns=["still"])
 
 
+def test_full_file_meta_cache_keeps_batch_files(tmp_path):
+    src = _make_dataset(tmp_path / "source")
+    output = tmp_path / "out"
+    convert(output, root=src)
+    expected = reader.LanceDBDataset(root=output, return_uint8=True).__getitems__([0, 10])
+    ds = reader.LanceDBDataset(root=output, return_uint8=True)
+    ds[0]
+    # Fill the cache so the first file is the oldest entry when the second one loads.
+    ds._file_meta.update(dict.fromkeys(range(2047), {}))
+    for item, reference in zip(ds.__getitems__([0, 10]), expected, strict=True):
+        assert torch.equal(item[VIDEO_KEY], reference[VIDEO_KEY])
+    assert len(ds._file_meta) == 2048
+    # A batch with more files than the limit stays whole.
+    files = [*range(2048), (VIDEO_KEY, 0, 1)]
+    ds._file_meta = reader.OrderedDict.fromkeys(files[:-1], {})
+    ds._load_file_meta(files)
+    assert ds._file_meta.keys() == set(files)
+
+
 def test_reader_defaults_prefer_cached_sparse_decoders(indexed_videos):
     output, _, options, _ = indexed_videos
     ds = reader.LanceDBDataset(root=output, storage_options=options, return_uint8=True)
