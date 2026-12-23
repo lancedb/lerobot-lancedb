@@ -151,6 +151,35 @@ def _storage_type(dtype: pa.DataType) -> pa.DataType:
     return dtype
 
 
+def _is_list_like(dtype: pa.DataType) -> bool:
+    return pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype)
+
+
+def _vector_shape(dtype: pa.DataType, sample) -> tuple[pa.DataType, int] | None:
+    """``(leaf_type, total_width)`` for a nested-list vector feature, or ``None``.
+
+    Multi-dimensional features (e.g. shape ``(24, 3)``) arrive as nested
+    list / large_list / fixed_size_list types. Lance rejects a FixedSizeList
+    whose value is itself a list, so every level must be flattened into one
+    fixed-size list of scalars; the reader restores the declared shape from
+    ``meta/features``. A struct or extension leaf is not a flat vector.
+    """
+    if _is_list_like(dtype):
+        if pa.types.is_fixed_size_list(dtype):
+            dim = dtype.list_size
+        elif isinstance(sample, list):
+            dim = len(sample)
+        else:
+            return None
+        inner = _vector_shape(dtype.value_type, sample[0] if isinstance(sample, list) and sample else None)
+        if inner is None:
+            return None
+        return inner[0], dim * inner[1]
+    if pa.types.is_struct(dtype) or isinstance(dtype, pa.BaseExtensionType):
+        return None
+    return dtype, 1
+
+
 def _frames_reader(files: list[Path]) -> pa.RecordBatchReader:
     """Stream the frames table from LeRobot ``data/`` parquet files, in index order.
 
@@ -158,7 +187,8 @@ def _frames_reader(files: list[Path]) -> pa.RecordBatchReader:
     every file into one in-memory table, and applies the Lance column transforms
     per batch: dotted keys -> underscores, fixed-width vector features (list) ->
     fixed-size list, language columns (list<struct>) keep their nested layout with
-    extension types stripped.
+    extension types stripped. Multi-dimensional vector features are flattened
+    through every list level into a single fixed-size list of scalars.
 
     Row order is load-bearing for the loader (row N == absolute frame N), so the
     ``index`` column is verified to stay monotonically non-decreasing across the
@@ -173,11 +203,25 @@ def _frames_reader(files: list[Path]) -> pa.RecordBatchReader:
             target = _storage_type(field.type)
             plan.append((field.name, "lang", target))
             out_fields.append(pa.field(to_lance_column(field.name), target))
-        elif pa.types.is_list(field.type) or pa.types.is_large_list(field.type):
-            width = len(pq.read_table(files[0], columns=[field.name]).column(field.name)[0])
-            out_type = pa.list_(field.type.value_type, width)
-            plan.append((field.name, "fsl", width))
-            out_fields.append(pa.field(to_lance_column(field.name), out_type))
+        # A fixed_size_list of scalars is already the target shape: keep it
+        # verbatim (rebuilding it through flatten would drop null rows).
+        elif _is_list_like(field.type) and not (
+            pa.types.is_fixed_size_list(field.type) and not _is_list_like(field.type.value_type)
+        ):
+            shape = None
+            first_column = pq.read_table(files[0], columns=[field.name]).column(field.name)
+            for i in range(len(first_column)):
+                shape = _vector_shape(field.type, first_column[i].as_py())
+                if shape is not None and shape[1] > 0:
+                    break
+            if shape is None or shape[1] <= 0:
+                plan.append((field.name, "asis", None))
+                out_fields.append(pa.field(to_lance_column(field.name), field.type))
+            else:
+                leaf_type, width = shape
+                out_type = pa.list_(leaf_type, width)
+                plan.append((field.name, "fsl", width))
+                out_fields.append(pa.field(to_lance_column(field.name), out_type))
         else:
             plan.append((field.name, "asis", None))
             out_fields.append(pa.field(to_lance_column(field.name), field.type))
@@ -204,7 +248,10 @@ def _frames_reader(files: list[Path]) -> pa.RecordBatchReader:
                     if kind == "lang" and col.type != arg:
                         col = col.cast(arg)
                     elif kind == "fsl":
-                        col = pa.FixedSizeListArray.from_arrays(col.flatten(), arg)
+                        flat = col
+                        while hasattr(flat, "flatten") and hasattr(flat.type, "value_type"):
+                            flat = flat.flatten()
+                        col = pa.FixedSizeListArray.from_arrays(flat, arg)
                     cols.append(col)
                 yield pa.RecordBatch.from_arrays(cols, schema=out_schema)
 
