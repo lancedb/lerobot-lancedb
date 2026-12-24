@@ -85,6 +85,23 @@ def test_range_io_overlaps_current_decode(dataset_root, monkeypatch):
     assert finished.is_set() and background
 
 
+@pytest.mark.parametrize("hint", [[1, 10], [10]], ids=["hinted-file", "current-file"])
+def test_full_file_meta_cache_keeps_files_in_use(dataset_root, monkeypatch, hint):
+    # Promote the file on its second read, so its decoder opens after lookahead runs.
+    monkeypatch.setattr("lerobot_lancedb.reader._PROMOTE_KEYFRAME_BYTES", 0)
+    ds = LanceDBDataset(root=dataset_root, use_mini_mp4=True)
+    ds[0]
+    # Fill the cache so the current file is the oldest entry when lookahead loads the next one.
+    ds._file_meta.update(dict.fromkeys(range(2047), {}))
+    ds._lookahead_buffer, ds._lookahead_hints = RangeBuffer(1 << 20), [hint]
+    try:
+        assert ds[0]["index"].item() == 0
+    finally:
+        ds._lookahead_buffer.close()
+    assert (VIDEO_KEY, 0, 1) in ds._file_meta
+    assert not ds._mini_ineligible
+
+
 def test_partial_vector_read_retains_whole_arrow_allocation():
     class Table:
         def fetch_blob_ranges(self, column, requests):
