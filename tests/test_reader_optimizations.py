@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import av
 import lancedb
 import numpy as np
+import pyarrow as pa
 import pytest
 import torch
 from test_convert_external import FPS, VIDEO_KEY, _make_dataset, _s3_loopback_server
@@ -403,6 +404,42 @@ def test_depth_merges_adjacent_windows_within_budget(monkeypatch):
     assert calls == [[0.0, 0.1, 0.2, 0.3], [0.4], [4.0]]
     for sample_idx, timestamps in requests:
         assert torch.equal(decoded[sample_idx], torch.tensor(timestamps).reshape(-1, 1, 1, 1).squeeze(0))
+
+
+@pytest.mark.parametrize(
+    "column_type",
+    [
+        pa.list_(pa.large_list(pa.float32()), 2),
+        pa.list_(pa.list_(pa.float32(), 3), 2),
+        pa.list_(pa.float32(), 6),
+    ],
+    ids=["fixed_size_list<large_list>", "fixed_size_list<fixed_size_list>", "fixed_size_list<float>"],
+)
+def test_fetch_rows_flattens_multidimensional_feature(column_type):
+    # Tables written before the converter flattened every list level stored
+    # a (2, 3) feature nested; fetching must recover all 6 scalars per row,
+    # not just the outer dimension, so _build_item can reshape to (2, 3).
+    rows = [
+        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+        [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]],
+    ]
+    if pa.types.is_fixed_size_list(column_type) and column_type.list_size == 6:
+        rows = [[value for inner in row for value in inner] for row in rows]
+    table = pa.table({"observation_state": pa.array(rows, column_type)})
+
+    ds = reader.LanceDBDataset.__new__(reader.LanceDBDataset)
+    ds._fetch_tabular_keys = ["observation.state"]
+    ds._fetch_columns = ["observation_state"]
+    ds._language_keys = set()
+    ds._frames_perm = SimpleNamespace(__getitems__=lambda indices: table.take(indices))
+
+    columns = ds._fetch_rows([0, 1])
+
+    assert np.array_equal(
+        columns["observation.state"],
+        np.array([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]], dtype=np.float32),
+    )
+    assert columns["observation.state"][0].reshape((2, 3)).tolist() == [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
 
 
 def test_episode_subset_mapping(indexed_videos):

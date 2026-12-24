@@ -1145,8 +1145,15 @@ class LanceDBDataset(torch.utils.data.Dataset):
                             ]
                 columns[key] = rows
             elif hasattr(array, "flatten") and hasattr(array.type, "value_type"):
-                values = array.flatten().to_numpy(zero_copy_only=False)
-                columns[key] = values.reshape(len(array), -1)
+                # Flatten through every list level: a multi-dimensional
+                # feature stored as nested lists must recover all of its
+                # scalars, not just the outer dimension, before _build_item
+                # reshapes it to the declared feature shape.
+                values = array
+                row_count = len(array)
+                while hasattr(values, "flatten") and hasattr(values.type, "value_type"):
+                    values = values.flatten()
+                columns[key] = values.to_numpy(zero_copy_only=False).reshape(row_count, -1)
             else:
                 columns[key] = array.to_numpy(zero_copy_only=False)
         return columns
